@@ -704,6 +704,11 @@ const SB_KEY='sb_publishable_lzmRs9XeYofIUmVq9FQEpA_g55F5Nf8';
 const RENOMBRES_BARBERO={'Bruno':'Santi'};
 function normalizarBarberos(lista){
   (lista||[]).forEach(c=>{
+    c.nombre=String(c.nombre??'').trim();
+    c.tel=String(c.tel??'').trim();
+    if(!Array.isArray(c.visitas)) c.visitas=[];
+    if(!Array.isArray(c.precios)) c.precios=[];
+    c.cortes=Number(c.cortes)||0;
     if(RENOMBRES_BARBERO[c.barbero]) c.barbero=RENOMBRES_BARBERO[c.barbero];
     (c.precios||[]).forEach(p=>{ if(p&&RENOMBRES_BARBERO[p.barbero]) p.barbero=RENOMBRES_BARBERO[p.barbero]; });
   });
@@ -711,7 +716,7 @@ function normalizarBarberos(lista){
 }
 let clientes=normalizarBarberos(JSON.parse(localStorage.getItem(KEY)||'[]'));
 let filtro='todos',semOff=0;
-function save(){localStorage.setItem(KEY,JSON.stringify(clientes))}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(clientes))}catch(e){console.warn('localStorage:',e)}}
 
 async function sbFetch(path,opts){
   opts=opts||{};
@@ -725,15 +730,71 @@ async function sbFetch(path,opts){
   const t=await r.text();return t?JSON.parse(t):null;
 }
 
-async function cargarDesdeNube(){
-  if(clientes.length>0) renderAll();
-  const data=await sbFetch('clientes?order=creado.desc&limit=1000');
-  if(data&&data.length>=0){clientes=normalizarBarberos(data);localStorage.setItem(KEY,JSON.stringify(clientes));}
+// ── Sincronización ──
+const KEY_PEND='bressati_pendientes_v1';
+let pendientes=new Set((()=>{try{return JSON.parse(localStorage.getItem(KEY_PEND)||'[]')}catch(e){return[]}})());
+let enVuelo=new Set(), tocados=new Map(), borrados=new Set();
+let ultimoIntento=0, syncEnCurso=null;
+function guardarPendientes(){try{localStorage.setItem(KEY_PEND,JSON.stringify([...pendientes]))}catch(e){}}
+
+// Trae TODOS los clientes, de a 1000 (Supabase corta en 1000 por consulta)
+async function traerTodosLosClientes(){
+  const PAG=1000,todos=[];
+  for(let off=0;off<200000;off+=PAG){
+    const data=await sbFetch('clientes?select=*&order=id.desc&limit='+PAG+'&offset='+off);
+    if(!data) return null;
+    todos.push(...data);
+    if(data.length<PAG) break;
+  }
+  return todos;
+}
+
+function cargarDesdeNube(){
+  if(syncEnCurso) return syncEnCurso;
+  ultimoIntento=Date.now();
+  const inicio=Date.now();
+  syncEnCurso=(async()=>{
+    try{
+      // Reintenta subir lo que no se pudo guardar antes
+      const reintentos=[...pendientes].filter(id=>!enVuelo.has(id)&&!borrados.has(id))
+        .map(id=>clientes.find(x=>x.id===id)).filter(Boolean).map(c=>guardarEnNube(c));
+      if(reintentos.length) await Promise.all(reintentos);
+      const data=await traerTodosLosClientes();
+      if(!data) return false;
+      const mapa=new Map(data.map(c=>[c.id,c]));
+      // Lo que se está guardando o se tocó durante la sync manda la versión local
+      clientes.forEach(c=>{
+        if(pendientes.has(c.id)||enVuelo.has(c.id)||(tocados.get(c.id)||0)>=inicio) mapa.set(c.id,c);
+      });
+      borrados.forEach(id=>mapa.delete(id));
+      const nueva=normalizarBarberos([...mapa.values()]).sort((a,b)=>(Number(b.id)||0)-(Number(a.id)||0));
+      if(JSON.stringify(nueva)!==JSON.stringify(clientes)){
+        clientes=nueva;save();refrescarVista();
+      }
+      return true;
+    }catch(e){console.error('Sync:',e);return false;}
+    finally{syncEnCurso=null;}
+  })();
+  return syncEnCurso;
+}
+
+function refrescarVista(){
   renderAll();
+  const qs=document.getElementById('quickSearch');
+  if(qs&&qs.value.trim()) quickSearchCliente();
+  const pp=document.getElementById('pagePerdidos');
+  if(pp&&pp.classList.contains('active')) renderPerdidos();
 }
 
 async function guardarEnNube(c){
-  await sbFetch("clientes?on_conflict=id",{method:"POST",headers:{"Prefer":"resolution=merge-duplicates"},body:JSON.stringify(c)});
+  pendientes.add(c.id);guardarPendientes();
+  enVuelo.add(c.id);tocados.set(c.id,Date.now());
+  try{
+    const r=await sbFetch("clientes?on_conflict=id",{method:"POST",headers:{"Prefer":"resolution=merge-duplicates"},body:JSON.stringify(c)});
+    if(r!==null){pendientes.delete(c.id);guardarPendientes();}
+    return r;
+  }catch(e){console.error('Guardar:',e);return null;}
+  finally{enVuelo.delete(c.id);tocados.set(c.id,Date.now());}
 }
 
 async function encolarMensaje(tel, mensaje, clienteId){
@@ -812,14 +873,64 @@ function vxSem(c,off=0){
   return(c.visitas||[]).filter(v=>v>=i&&v<=f).length;
 }
 
+// ══ BÚSQUEDA ══
+// Sin acentos, sin mayúsculas, sin espacios de más
+function normTxt(s){
+  return String(s??'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+}
+function soloDigitos(s){return String(s??'').replace(/\D/g,'');}
+function telVariantes(d){
+  const v=[d];
+  if(d.startsWith('549')) v.push(d.slice(3)); else if(d.startsWith('54')) v.push(d.slice(2));
+  if(d.startsWith('0')) v.push(d.slice(1));
+  return v.filter(x=>x.length>=3);
+}
+// Devuelve 0 si no coincide; más alto = mejor coincidencia
+function puntajeCliente(c,q){
+  const qn=normTxt(q);if(!qn) return 0;
+  let best=0;
+  const qd=soloDigitos(q);
+  const esNumero=qd.length>=3&&qd.length===String(q).replace(/[\s\-().+]/g,'').length;
+  if(esNumero){
+    const tel=soloDigitos(c.tel);
+    if(telVariantes(qd).some(v=>tel.includes(v))) best=tel.endsWith(qd)||tel===qd?90:80;
+    return best;
+  }
+  const nom=normTxt(c.nombre);
+  if(nom===qn) return 100;
+  if(nom.startsWith(qn)) return 95;
+  const tokens=qn.split(' '),palabras=nom.split(' ');
+  if(tokens.every(t=>palabras.some(p=>p.startsWith(t)))) return 85;
+  if(nom.includes(qn)) return 70;
+  if(tokens.every(t=>nom.includes(t))) return 60;
+  return 0;
+}
+function buscarClientes(q,lista){
+  return lista.map(c=>({c,s:puntajeCliente(c,q)})).filter(x=>x.s>0)
+    .sort((a,b)=>b.s-a.s||(b.c.cortes||0)-(a.c.cortes||0)).map(x=>x.c);
+}
+
+let qsToken=0;
 function quickSearchCliente(){
-  const q=document.getElementById('quickSearch').value.toLowerCase().trim();
+  const q=document.getElementById('quickSearch').value.trim();
   const res=document.getElementById('quickSearchResults');
+  const tk=++qsToken;
   if(!q){res.style.display='none';return;}
-  const found=clientes.filter(c=>c.nombre.toLowerCase().includes(q)||c.tel.includes(q)).slice(0,5);
+  const found=buscarClientes(q,clientes).slice(0,8);
   if(!found.length){
     res.style.display='block';
-    res.innerHTML='<div style="padding:14px 16px;font-size:12px;color:var(--gray)">No encontrado — agendalo como cliente nuevo 👇</div>';
+    // No está en el teléfono: buscamos en la nube por si lo cargaron en otro dispositivo
+    if(Date.now()-ultimoIntento>3000||syncEnCurso){
+      res.innerHTML='<div style="padding:14px 16px;font-size:12px;color:var(--gray)">🔄 Buscando en la nube…</div>';
+      cargarDesdeNube().then(()=>{
+        if(tk!==qsToken) return;
+        if(buscarClientes(q,clientes).length) quickSearchCliente();
+        else res.innerHTML='<div style="padding:14px 16px;font-size:12px;color:var(--gray)">No encontrado — agendalo como cliente nuevo 👇</div>';
+      });
+    } else {
+      res.innerHTML='<div style="padding:14px 16px;font-size:12px;color:var(--gray)">No encontrado — agendalo como cliente nuevo 👇</div>';
+    }
     return;
   }
   res.style.display='block';
@@ -829,7 +940,7 @@ function quickSearchCliente(){
     const dias=diasDesde(c);
     const diasTxt=dias===0?'🟢 Vino hoy':dias===null?'':dias>15?`⚠ ${dias}d sin venir`:`${dias}d`;
     return`<div onclick="seleccionarClienteRapido(${c.id})" style="padding:12px 16px;border-bottom:1px solid var(--border);cursor:pointer;display:flex;align-items:center;gap:10px;transition:background .15s" onmouseover="this.style.background='rgba(255,255,255,.04)'" onmouseout="this.style.background=''">
-      <div class="client-avatar ${r.cls}" style="width:34px;height:34px;font-size:12px;flex-shrink:0">${c.nombre.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase()}</div>
+      <div class="client-avatar ${r.cls}" style="width:34px;height:34px;font-size:12px;flex-shrink:0">${c.nombre.split(' ').filter(Boolean).map(w=>w[0]).join('').slice(0,2).toUpperCase()}</div>
       <div style="flex:1;min-width:0">
         <div style="font-size:13px;font-weight:700;color:var(--white)">${c.nombre}</div>
         <div style="font-size:11px;color:var(--gray);margin-top:2px">${c.tel}${c.barbero?' · ✂️ '+c.barbero:''} · ${r.emoji} ${r.nombre}</div>
@@ -1166,6 +1277,7 @@ async function guardarEdicion(){
 function eliminarCliente(id){
   if(!confirm('¿Eliminar este cliente?'))return;
   clientes=clientes.filter(x=>x.id!==id);
+  borrados.add(id);pendientes.delete(id);guardarPendientes();
   save();closeModal();renderAll();
   mostrarSync('🗑 Eliminando...');
   eliminarDeNube(id).then(()=>ocultarSync()).catch(e=>console.error(e));
@@ -1224,18 +1336,18 @@ function renderStats(){
 }
 
 function renderClientes(){
-  const q=document.getElementById('searchInput').value.toLowerCase(),hoy=hoyStr();
+  const q=document.getElementById('searchInput').value.trim(),hoy=hoyStr();
   let lista=clientes.filter(c=>{
     if(filtro==='hoy'&&!(c.visitas&&c.visitas.includes(hoy)))return false;
     if(filtro==='perdidos'&&(diasDesde(c)||0)<=30)return false;
-    if(q&&!c.nombre.toLowerCase().includes(q)&&!c.tel.includes(q))return false;
     return true;
   });
+  if(q) lista=buscarClientes(q,lista);
   const el=document.getElementById('clientesList');
   if(!lista.length){el.innerHTML=`<div class="empty"><div class="empty-icon">✂️</div><div class="empty-txt">${clientes.length===0?'Agregá tu primer cliente arriba':'Sin resultados'}</div></div>`;return}
   el.innerHTML=lista.map(c=>{
     const r=getRango(c.cortes),dias=diasDesde(c);
-    const ini=c.nombre.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase();
+    const ini=c.nombre.split(' ').filter(Boolean).map(w=>w[0]).join('').slice(0,2).toUpperCase();
     const diasTxt=dias===null?'':dias===0?'🟢 Hoy':`${dias}d sin venir`;
     const diasCls=dias===null?'':dias===0?'days-ok':dias>15?'days-alert':dias>7?'days-warn':'';
     const vm=vxMes(c),perdido=(dias||0)>15;
@@ -1431,7 +1543,7 @@ function renderPerdidos(){
   if(!lista.length){el.innerHTML='<div class="empty"><div class="empty-icon">🎉</div><div class="empty-txt">¡Todos tus clientes están activos!</div></div>';return}
   el.innerHTML=lista.map(c=>{
     const r=getRango(c.cortes),dias=diasDesde(c);
-    const ini=c.nombre.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase();
+    const ini=c.nombre.split(' ').filter(Boolean).map(w=>w[0]).join('').slice(0,2).toUpperCase();
     return`<div class="client-card perdido">
       <div class="client-avatar ${r.cls}">${ini}</div>
       <div class="client-info">
@@ -1456,7 +1568,13 @@ function renderPerdidos(){
 }
 
 function renderAll(){renderStats();renderClientes()}
+renderAll();
 cargarDesdeNube();
+// Mantiene la lista al día sola: cada 20 s, al volver a la app y al recuperar internet
+setInterval(()=>{if(!document.hidden)cargarDesdeNube();},20000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)cargarDesdeNube();});
+window.addEventListener('online',()=>cargarDesdeNube());
+document.getElementById('quickSearch').addEventListener('focus',()=>{if(Date.now()-ultimoIntento>10000)cargarDesdeNube();});
 document.getElementById('modalWsp').addEventListener('click',function(e){if(e.target===this)closeModal()});
 document.getElementById('modalEditar').addEventListener('click',function(e){if(e.target===this)closeEditarModal()});
 
