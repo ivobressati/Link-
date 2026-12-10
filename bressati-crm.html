@@ -1033,7 +1033,7 @@ function buildMsgCorte(c){
   m+='\n\n';
   if(r.sig)m+=`📋 Te ${r.falta===1?'falta':'faltan'} *${r.falta} corte${r.falta!==1?'s':''}* para llegar a *${r.sig}*\n\n`;
   else m+=`🏆 *¡Sos Diamante!* El nivel más alto.\n\n`;
-  m+=`📅 *Reservá tu próximo turno acá:*\nhttps://bressatistudio1.site.agendapro.com/ar\n\n`;
+  m+=`📅 *Reservá tu próximo turno acá:*\nhttps://bressatibarberiaturnos.netlify.app/?sucursal=cosquin\n\n`;
   m+=`⭐ *¿Te gustó el servicio? Nos ayudás mucho con tu reseña en Google:*\nhttps://maps.app.goo.gl/zDGgSPrByqi6mEXR8\n\n`;
   m+=`¡Te esperamos pronto! 💈\n_Barber Studio Bressati_`;
   return m;
@@ -1055,7 +1055,7 @@ function buildMsgPerdido(c){
   if(r.desc!=='Sin descuento')m+=` con *${r.desc}* en tu próxima visita`;
   m+='.\n\n';
   if(r.sig)m+=`Solo te faltan *${r.falta} cortes* para subir a *${r.sig}*.\n\n`;
-  m+=`📅 *Reservá tu turno fácil acá:*\nhttps://bressatistudio1.site.agendapro.com/ar\n\n`;
+  m+=`📅 *Reservá tu turno fácil acá:*\nhttps://bressatibarberiaturnos.netlify.app/?sucursal=cosquin\n\n`;
   m+=`¡Te esperamos cuando quieras! 🙌\n_Barber Studio Bressati_`;
   return m;
 }
